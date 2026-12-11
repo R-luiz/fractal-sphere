@@ -35,8 +35,15 @@ function start(): void {
     showStartupError(error);
     return;
   }
-  mountPanel(document.body, store, renderer);
-  attachInput(canvas, store);
+  const panel = mountPanel(document.body, store, renderer);
+  const detachInput = attachInput(canvas, store, panel.runEffect);
+  import.meta.hot?.dispose(() => {
+    detachInput();
+    panel.dispose();
+    renderer.dispose();
+  });
+  // Development only: lets the console and automated checks read and change the state.
+  if (import.meta.env.DEV) Object.assign(window, { __store: store, __renderer: renderer });
 }
 
 start();

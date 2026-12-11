@@ -14,13 +14,13 @@ void main() {
 `;
 
 /** Palette ids of AppState.coloring, in the order of the uPalette uniform. */
-export const PALETTE_INDEX = { gray: 0, fire: 1, ocean: 2, rainbow: 3, twilight: 4 } as const;
+export const PALETTE_INDEX = { gray: 0, fire: 1, ocean: 2, rainbow: 3, twilight: 4, fractol: 5 } as const;
 
 /** Escape radius of the smooth count: 2^8. The escape test that decides inside / outside stays |z| < 2. */
 const SMOOTH_RADIUS_SQUARED = '65536.0';
 
-// View rays and coloring, common to both programs.
-const COMMON = `
+// View rays and coloring, common to every program (the deep family programs of ./deepFamilyShader.ts too).
+export const COMMON = `
 // true: the original 2D display; false: the image on the inside of the unit sphere.
 uniform bool uFlat;
 // 1 / drawing-buffer size in pixels.
@@ -94,6 +94,23 @@ vec3 escapeColor(int iterations, vec2 z, vec2 c) {
 // main.cpp: static_cast<Uint8>(std::min(255.0, std::max(0.0, t * 255.0))), a truncation to a byte.
 vec4 grayColor(float t) {
   return vec4(vec3(floor(clamp(t * 255.0, 0.0, 255.0)) / 255.0), 1.0);
+}
+`;
+
+// Indexed drawing shared by the family and CPU value texture programs. Palette rows can wrap at
+// MAX_TEXTURE_SIZE; only the last row can have padding.
+export const VALUE_COLORS = `
+uniform sampler2D uFractolPalette;
+
+vec4 fractolColor(int m) {
+  int width = textureSize(uFractolPalette, 0).x;
+  return texelFetch(uFractolPalette, ivec2(m % width, m / width), 0);
+}
+
+vec4 appCountColor(int m, int iterations, float count) {
+  if (m >= iterations) return vec4(0.0, 0.0, 0.0, 1.0);
+  if (uPalette == 0) return grayColor(float(m) / float(iterations));
+  return vec4(palette(count / uCycle + uOffset), 1.0);
 }
 `;
 

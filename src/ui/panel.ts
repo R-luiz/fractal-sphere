@@ -1,10 +1,17 @@
 // Control panel: every parameter of the state, bound both ways. Controls write only through
 // `store.update`, and the panel re-reads the whole state after every change, whoever made it.
+import { COLOR_PROGRAMS, describePalette, PALETTE_ALGOS, rebootColors, spaceColors } from '../fractol/colors';
+import { formatCDouble } from '../fractol/export';
+import { KEY_PROFILES, type KeyEffect } from '../fractol/navigation';
+import { PRESETS } from '../fractol/presets';
+import type { Formula, KeyProfile } from '../fractol/types';
 import { centerToDecimal, pan, setCenterFromDecimal, setZoomLog10, zoomLog10 } from '../math/deep';
 import type { Vec3 } from '../render/camera';
 import type { Renderer } from '../render/renderer';
 import { defaultState, MAX_EYE_DISTANCE, MAX_FOV, MIN_FOV, PALETTES, type AppState, type DeepPlane, type Store, type ViewMode } from '../state';
-import { clamp, clampFov, followZoom, ITERATION_STEP, MIN_ZOOM_LOG10, stepIterations, wrapAngle, zoomPlane } from './input';
+import type { ExportKind, ExportReply, ExportRequest } from './export.worker';
+import { applyPreset, followZoom, MAX_KOCH_DEPTH, withFormulaType, type FormulaType } from './fractolState';
+import { clamp, clampFov, ITERATION_STEP, MIN_ZOOM_LOG10, stepIterations, wrapAngle, zoomPlane } from './input';
 
 const DEG = 180 / Math.PI;
 const BUTTON_ZOOM_FACTOR = 2;
@@ -20,9 +27,48 @@ const PERF_INTERVAL_MS = 250;
 /** No frame for this long: the renderer is idle (it draws only on change). */
 const PERF_IDLE_MS = 500;
 const COMPACT_VIEWPORT = '(max-width: 699.98px)';
+const APP_PRESET = 'app';
+const MAX_EXPORT_SIDE = 4096;
+const DEFAULT_EXPORT_WIDTH = 900;
+const DEFAULT_EXPORT_HEIGHT = 600;
+const SMOOTH_TITLE = 'Compte d’itérations fractionnaire : supprime les bandes de couleur';
+
+const PROFILE_LABELS: Record<KeyProfile, string> = {
+  app: 'Application — zoom continu, itérations ±100',
+  'fractol-c5c5c85': 'fractol — premières versions (c5c5c85 à d9c71d4, 7b1c7e4)',
+  'fractol-94930a7': 'fractol 94930a7 — couleurs sur Espace',
+  'fractol-6afe367': 'fractol 6afe367 à 25ed2e8 — constantes 1–4',
+  'fractol-57feb0f': 'fractol 57feb0f et 5b7685d — itérations ±10',
+  'fractol-f428fce': 'fractol f428fce — pas de dix, minimum de 1',
+  'fractol-8a4a43e': 'fractol 8a4a43e à 97c2a38 — pas de cinq, palette recalculée',
+  'fractol-22e6199': 'fractol 22e6199 à 89fe87b — palette Mandelbrot sur Espace',
+  'fractol-8eb83e2': 'fractol 8eb83e2 — toutes les palettes sur Espace',
+  fractol: 'fractol 4c565de et fractol-V2 ef3c1c5 — puissance réglable',
+  simple: 'simple_fractol — navire ardent et itérations +20 / −5',
+  'v2-547400d': 'fractol-V2 547400d — première table logarithmique',
+  'v2-29e33a5': 'fractol-V2 29e33a5 et de579c8 — Julia sur J',
+  'v2-cbe574f': 'fractol-V2 cbe574f — seuil réglable et image.bmp',
+  'v2-d016cb1': 'fractol-V2 d016cb1 — constantes fines et impression des paramètres',
+  'v2-1b67bfc': 'fractol-V2 1b67bfc et 7c55ebc — Newton linéaire et BMP',
+  'v2-c36cd2b': 'fractol-V2 c36cd2b — FdF dérivé des couleurs',
+  v2: 'fractol-V2 baa4736 à e69ee8c — Newton, FdF et impression des couleurs',
+  home: 'fractolhome — S demande de redimensionner la fenêtre',
+};
+
+const PATH_LABELS: Partial<Record<string, readonly [string, string]>> = {
+  direct: ['GPU direct', 'Calcul direct sur la carte graphique'],
+  deep: ['précision étendue', 'Orbite de référence en haute précision sur le processeur, écarts itérés sur le GPU'],
+  family: ['GPU · famille fractol', 'Orbite de référence en haute précision pour cette formule fractol'],
+  cpu: ['processeur', 'Calcul progressif sur le processeur'],
+};
 
 type Read = (state: AppState) => number;
 type Write = (state: AppState, value: number) => void;
+
+const readFormula = <K extends keyof Formula>(key: K) => (state: AppState): Formula[K] => state.formula[key];
+const writeFormula = <K extends keyof Formula>(key: K) => (state: AppState, value: Formula[K]): void => {
+  if (state.formula[key] !== value) state.formula = { ...state.formula, [key]: value };
+};
 
 function h<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -49,28 +95,35 @@ function setIterations(state: AppState, value: number): void {
   state.plane.iterations = value;
 }
 
-/** Builds the panel into `parent`. Returns a function that removes it. */
-export function mountPanel(parent: HTMLElement, store: Store, renderer: Renderer): () => void {
+/** Builds the panel and the effects shared by its buttons and the scene shortcuts. */
+export function mountPanel(parent: HTMLElement, store: Store, renderer: Renderer) {
   const syncs: ((state: AppState) => void)[] = [];
 
-  /** Number field committed on Enter or blur; full double precision, never rewritten while typed in. */
-  const numberInput = (read: Read, write: Write, options: { integer?: boolean; min?: number; max?: number; title: string }) => {
-    const input = h('input', { type: 'number', step: options.integer ? '1' : 'any', title: options.title });
+  /** Full double precision, never rewritten while being typed. */
+  const numberInput = (
+    read: Read, write: Write, options: { integer?: boolean; step?: number; live?: boolean; min?: number; max?: number; title: string },
+  ) => {
+    const input = h('input', { type: 'number', step: String(options.step ?? (options.integer ? 1 : 'any')), title: options.title });
     if (options.min !== undefined) input.min = String(options.min);
     if (options.max !== undefined) input.max = String(options.max);
     const show = (state: AppState): void => {
       const text = String(read(state));
       if (input.value !== text) input.value = text;
     };
-    input.addEventListener('change', () => {
+    const change = (): void => {
       const value = options.integer ? Math.trunc(input.valueAsNumber) : input.valueAsNumber;
       if (
         Number.isFinite(value) &&
         (options.min === undefined || value >= options.min) &&
-        (options.max === undefined || value <= options.max)
+        (options.max === undefined || value <= options.max) &&
+        (!options.live || value !== read(store.state))
       ) {
         store.update((state) => write(state, value));
       }
+    };
+    if (options.live) input.addEventListener('input', change);
+    input.addEventListener('change', () => {
+      change();
       show(store.state);
     });
     input.addEventListener('blur', () => show(store.state));
@@ -86,7 +139,7 @@ export function mountPanel(parent: HTMLElement, store: Store, renderer: Renderer
     input.addEventListener('input', () => store.update((state) => write(state, input.valueAsNumber)));
     syncs.push((state) => {
       // Moves under half a step are invisible; skipping them keeps a dragged thumb where it is.
-      const value = read(state);
+      const value = clamp(read(state), min, max);
       if (Math.abs(input.valueAsNumber - value) > step / 2) input.value = String(value);
     });
     return input;
@@ -107,6 +160,30 @@ export function mountPanel(parent: HTMLElement, store: Store, renderer: Renderer
       output.textContent = format(state);
     });
     return h('label', { className: 'slider', title }, h('span', {}, label), input, output);
+  };
+
+  const selectInput = <T extends string>(
+    options: readonly (readonly [T, string])[], read: (state: AppState) => T, write: (state: AppState, value: T) => void,
+  ) => {
+    const input = h('select', {}, ...options.map(([value, textContent]) => h('option', { value, textContent })));
+    input.addEventListener('change', () => {
+      const choice = options.find(([value]) => value === input.value);
+      if (choice) store.update((state) => write(state, choice[0]));
+    });
+    syncs.push((state) => {
+      const value = read(state);
+      if (input.value !== value) input.value = value;
+    });
+    return input;
+  };
+
+  const when = (visible: (state: AppState) => boolean, ...children: Node[]) => {
+    const group = h('div', { className: 'control-group' }, ...children);
+    syncs.push((state) => {
+      const hide = !visible(state);
+      if (group.hidden !== hide) group.hidden = hide;
+    });
+    return group;
   };
 
   const field = (label: string, input: HTMLInputElement | HTMLSelectElement) =>
@@ -204,19 +281,173 @@ export function mountPanel(parent: HTMLElement, store: Store, renderer: Renderer
     zoomReadout.replaceChildren('× 10', h('sup', {}, zoomLog10(state.plane).toFixed(1)));
   });
 
-  const paletteSelect = h('select', { title: 'Palette de couleurs ; « Gris » est le rendu du programme d’origine' });
-  for (const palette of PALETTES) paletteSelect.append(h('option', { value: palette.id, textContent: palette.label }));
-  paletteSelect.addEventListener('change', () => {
-    const palette = PALETTES.find((candidate) => candidate.id === paletteSelect.value);
-    if (palette) {
-      store.update((state) => {
-        state.coloring.palette = palette.id;
-      });
+  const presetInput = h('select', {}, h('option', { value: APP_PRESET, textContent: 'Application (z² + c d’origine)' }));
+  const repositories = new Map<string, HTMLOptGroupElement>();
+  for (const preset of PRESETS) {
+    const repo = preset.source.slice(0, preset.source.indexOf('@'));
+    let group = repositories.get(repo);
+    if (!group) {
+      group = h('optgroup', { label: repo });
+      repositories.set(repo, group);
+      presetInput.append(group);
     }
+    group.append(h('option', { value: preset.id, textContent: preset.label, title: preset.source }));
+  }
+  const selectPreset = (): void => {
+    const preset = PRESETS.find(({ id }) => id === presetInput.value);
+    store.update((state) => Object.assign(state, applyPreset(state, preset)));
+    exportWidth.value = String(preset?.width ?? DEFAULT_EXPORT_WIDTH);
+    exportHeight.value = String(preset?.height ?? DEFAULT_EXPORT_HEIGHT);
+  };
+  presetInput.addEventListener('change', selectPreset);
+  const presetsSection = section('Préréglages', 'presets', true,
+    field('Vue de départ', presetInput),
+    h('div', { className: 'row' }, button('Réappliquer', 'Rétablir les réglages du préréglage sélectionné', selectPreset)),
+  );
+
+  const escape = (state: AppState) => state.formula.kind === 'escape';
+  const newton = (state: AppState) => state.formula.kind === 'newton';
+  const usesPower = (state: AppState) => state.formula.op === 'product' || state.formula.op === 'squarings';
+  const usesCos = (state: AppState) => state.formula.index === 'logCos' || state.formula.index === 'logCosInt' || state.formula.index === 'logt';
+  const constant = (key: 'c1' | 'c2', label: string) => h('div', { className: 'control-group' },
+    field(label, numberInput(readFormula(key), writeFormula(key), { min: -4, max: 4, step: 0.005, live: true, title: label })),
+    rangeInput(-4, 4, 0.005, readFormula(key), writeFormula(key), `${label} (curseur)`),
+  );
+  const formulaSection = section('Formule', 'formula', true,
+    field('Type', selectInput<FormulaType>(
+      [['mandelbrot', 'Mandelbrot'], ['julia', 'Julia'], ['newton', 'Newton'], ['koch', 'Koch']],
+      ({ formula }) => formula.kind === 'escape' ? (formula.julia ? 'julia' : 'mandelbrot') : formula.kind,
+      (state, type) => Object.assign(state, withFormulaType(state, type)),
+    )),
+    when((state) => newton(state) || (escape(state) && usesPower(state)),
+      field('Puissance p (entier)', numberInput(readFormula('power'), writeFormula('power'), {
+        integer: true, live: true, title: 'Exposant entier p, ou nombre de carrés successifs + 1',
+      })),
+    ),
+    when((state) => newton(state) || (escape(state) && state.formula.julia),
+      h('div', { className: 'grid2' }, constant('c1', 'c1 — Partie réelle'), constant('c2', 'c2 — Partie imaginaire')),
+    ),
+    when((state) => newton(state) ? state.formula.newton !== 'rht' :
+      escape(state) && (usesPower(state) || state.formula.op === 'product2'),
+      checkRow('Navire ardent (Burning Ship)', 'Prend |re(z)| et |im(z)| avant la puissance', checkbox(readFormula('burn'), writeFormula('burn'))),
+    ),
+    when(escape,
+      field('Opération — z ← op(z) + c', selectInput<Formula['op']>([
+        ['product', 'Produit : z^p'], ['squarings', 'Carrés successifs : z^(2^(p − 1))'],
+        ['square', 'Carré en ligne : z²'], ['inti', 'pow_inti : réutilise le nouveau réel'],
+        ['plus', 'Somme re² + im²'], ['product2', 'Produit : puissance fixée à 2'],
+      ], readFormula('op'), writeFormula('op'))),
+      field('Condition pour continuer', selectInput<Formula['bailout']>([
+        ['abs2', '|z| < 2'], ['sq4', '|z|² < 4'], ['sq3', '|z|² < 3'], ['modf', '|z|² < 2,6 + modf × 0,05'],
+      ], readFormula('bailout'), writeFormula('bailout'))),
+      when((state) => state.formula.bailout === 'modf', sliderRow(
+        'modf', 'Décale le seuil d’échappement', rangeInput(-12, 200, 1, readFormula('modf'), writeFormula('modf'), 'modf'),
+        (state) => String(state.formula.modf),
+      )),
+      when((state) => !state.formula.julia,
+        checkRow('Départ z₀ = c', 'Commence au point c au lieu de zéro', checkbox(readFormula('startAtC'), writeFormula('startAtC'))),
+      ),
+      checkRow('Tester après l’itération', 'N’incrémente pas le compteur pour le pas qui s’échappe',
+        checkbox(readFormula('testAfter'), writeFormula('testAfter'))),
+      field('Indice de couleur / lissage', selectInput<Formula['index']>([
+        ['iter', 'Itérations : i'], ['log1125', 'Double log de |z|, base 1,125'], ['log13', 'Double log de |z|, base 1,3'],
+        ['logCosInt', 'Double log de |z|, cosinus (colorint / 10 entier)'], ['logLogI', 'Double log de i, base 1,75'],
+        ['logCos', 'Double log de |z|², cosinus'], ['logt', 'Table logt de |z|², divisée par le cosinus'],
+      ], readFormula('index'), writeFormula('index'))),
+      when((state) => state.formula.index === 'logt', field('colorint de la table logt',
+        numberInput(readFormula('logtColorint'), writeFormula('logtColorint'), { integer: true, live: true, title: 'Valeur de colorint employée pour construire la table logt' }),
+      )),
+      when(usesCos,
+        checkRow('Cosinus lié à colorint', 'Recalcule le diviseur lorsque colorint change', checkbox(
+          (state) => state.formula.cosColorint === 'live',
+          (state, live) => writeFormula('cosColorint')(state, live ? 'live' : state.fractol.colorint),
+        )),
+        when((state) => state.formula.cosColorint !== 'live', field('colorint du cosinus',
+          numberInput(
+            (state) => state.formula.cosColorint === 'live' ? state.fractol.colorint : state.formula.cosColorint,
+            writeFormula('cosColorint'),
+            { integer: true, live: true, title: 'Valeur de colorint fixée pour le diviseur' },
+          ),
+        )),
+      ),
+    ),
+    when(newton,
+      field('Polynôme f(z) — z ← z − f(z) / f′(z)', selectInput<Formula['newton']>([
+        ['linear', 'z^p + (c1·re(z) + i·c2·im(z))'], ['const', 'z^p + c1 + i·c2'],
+        ['rht', 'rht : puissance repliée + z² + terme linéaire'],
+      ], readFormula('newton'), writeFormula('newton'))),
+      sliderRow('Précision', 'Arrêt quand |f(z)|² est inférieur à cette précision', rangeInput(
+        -30, -2, 1, (state) => Math.log10(state.formula.precision),
+        (state, value) => writeFormula('precision')(state, 10 ** value), 'Précision de Newton (échelle logarithmique)',
+      ), (state) => state.formula.precision.toExponential(0)),
+    ),
+    when((state) => state.formula.kind === 'koch',
+      sliderRow('Profondeur', 'Subdivisions par côté du triangle (également à la molette)', rangeInput(
+        0, MAX_KOCH_DEPTH, 1, readFormula('kochDepth'), writeFormula('kochDepth'), 'Profondeur de Koch',
+      ), (state) => String(state.formula.kochDepth)),
+    ),
+  );
+
+  const paletteSelect = selectInput(
+    PALETTES.map(({ id, label }) => [id, label]),
+    (state) => state.coloring.palette,
+    (state, id) => { state.coloring.palette = id; },
+  );
+  const algoSelect = selectInput(
+    PALETTE_ALGOS.map(({ algo, label }) => [algo, label]),
+    (state) => state.fractol.algo,
+    (state, algo) => {
+      const choices = PALETTE_ALGOS.find((candidate) => candidate.algo === algo)!;
+      state.fractol = { ...COLOR_PROGRAMS[choices.variants[0]!.program] };
+    },
+  );
+  const variantSelect = h('select');
+  variantSelect.addEventListener('change', () => {
+    store.update((state) => {
+      const variant = PALETTE_ALGOS.find(({ algo }) => algo === state.fractol.algo)?.variants.find(({ variant }) => variant === variantSelect.value);
+      if (variant) state.fractol = { ...COLOR_PROGRAMS[variant.program] };
+    });
   });
-  syncs.push((state) => {
-    if (paletteSelect.value !== state.coloring.palette) paletteSelect.value = state.coloring.palette;
+  let variantsOf: AppState['fractol']['algo'] | undefined;
+  syncs.push(({ fractol }) => {
+    if (variantsOf !== fractol.algo) {
+      const variants = PALETTE_ALGOS.find(({ algo }) => algo === fractol.algo)!.variants;
+      variantSelect.replaceChildren(...variants.map(({ variant, label }) => h('option', { value: variant, textContent: label })));
+      variantsOf = fractol.algo;
+    }
+    if (variantSelect.value !== fractol.variant) variantSelect.value = fractol.variant;
   });
+  const palettePreview = h('pre', { className: 'console-output', hidden: true });
+  const paletteDetails = (): string => describePalette(store.state.fractol, store.state.plane.iterations);
+  let describedColors: AppState['fractol'] | undefined;
+  let describedIterations: number | undefined;
+  const syncPalettePreview = ({ fractol, plane }: AppState): void => {
+    if (palettePreview.hidden || (describedColors === fractol && describedIterations === plane.iterations)) return;
+    palettePreview.textContent = paletteDetails();
+    describedColors = fractol;
+    describedIterations = plane.iterations;
+  };
+  syncs.push(syncPalettePreview);
+  const fractolOptions = when((state) => state.coloring.palette === 'fractol',
+    field('Algorithme', algoSelect),
+    field('Variante historique', variantSelect),
+    field('colorint', numberInput((state) => state.fractol.colorint, (state, colorint) => {
+      state.fractol = { ...state.fractol, colorint, builtIter: 0 };
+    }, { integer: true, live: true, title: 'Paramètre de couleurs des programmes fractol' })),
+    h('div', { className: 'row' },
+      button('Espace', 'Appliquer la touche Espace du profil de couleurs', () => store.update((state) => {
+        state.fractol = spaceColors(state.fractol, state.nav.keys, state.formula, state.plane.iterations);
+      })),
+      button('Reboot couleurs', 'Relancer la palette quand la version historique le permet', () => store.update((state) => {
+        state.fractol = rebootColors(state.fractol, state.nav.keys);
+      })),
+    ),
+    h('div', { className: 'row' }, button('Voir les 9 premières couleurs', 'Valeurs RVB affichées par la touche V', () => {
+      palettePreview.hidden = !palettePreview.hidden;
+      syncPalettePreview(store.state);
+    })),
+    palettePreview,
+  );
 
   const cycleInput = rangeInput(
     CYCLE_LOG2_MIN,
@@ -244,13 +475,148 @@ export function mountPanel(parent: HTMLElement, store: Store, renderer: Renderer
       state.coloring.smooth = value;
     },
   );
-  // Gray is the original coloring: cycle, offset and smoothing do not apply to it.
+  const smoothRow = checkRow('Lissage', SMOOTH_TITLE, smoothInput);
+  let smoothApplies = true;
+  const syncSmoothing = (state: AppState): void => {
+    const appPalette = state.coloring.palette !== 'gray' && state.coloring.palette !== 'fractol';
+    smoothInput.disabled = !appPalette || !smoothApplies;
+    smoothRow.title = !appPalette
+      ? 'Ce lissage ne s’applique pas aux palettes Gris et fractol.'
+      : smoothApplies ? SMOOTH_TITLE
+        : 'Le calcul sur processeur utilise directement l’indice de la formule, sans ce lissage supplémentaire.';
+  };
   syncs.push((state) => {
-    const gray = state.coloring.palette === 'gray';
-    cycleInput.disabled = gray;
-    offsetInput.disabled = gray;
-    smoothInput.disabled = gray;
+    cycleInput.disabled = offsetInput.disabled = state.coloring.palette === 'gray';
+    syncSmoothing(state);
   });
+
+  const notchCount = h('output', { className: 'readout' });
+  syncs.push((state) => {
+    const text = String(state.fractolZoom);
+    if (notchCount.textContent !== text) notchCount.textContent = text;
+  });
+  const navigationSection = section('Navigation', 'navigation', false,
+    field('Molette', selectInput<AppState['nav']['wheel']>([
+      ['smooth', 'Application : zoom progressif'], ['v1', 'fractol : déplacement successif des bords'],
+      ['v1floor', 'fractol : bords successifs, plancher hors Julia'], ['x2', 'fractol-V2 : ×2 par cran'],
+      ['x2floor', 'fractol-V2 : ×2 par cran avec plancher'],
+    ], (state) => state.nav.wheel, (state, value) => { state.nav.wheel = value; })),
+    field('Déplacement par flèche', selectInput<AppState['nav']['pan']>([
+      ['view', 'Application : 5 % de la vue'], ['cosh', 'fractol : 0,1 / cosh(zoom^0,75)'], ['fixed', 'fractol-V2 : 0,1'],
+    ], (state) => state.nav.pan, (state, value) => { state.nav.pan = value; })),
+    field('Formule des itérations automatiques', selectInput<AppState['nav']['auto']>([
+      ['depth', 'Application : profondeur réelle du zoom'], ['m50', '50 + tronc(zoom × 1,3)'],
+      ['m50b', 'tronc(50 + zoom × 1,3)'], ['m47', 'tronc(47 + zoom × 2,2)'],
+      ['j95a', '95 + tronc(zoom × 1,2)'], ['j95b', 'tronc(95 + zoom × 1,4)'],
+    ], (state) => state.nav.auto, (state, value) => { state.nav.auto = value; followZoom(state); })),
+    field('Profil clavier', selectInput(
+      (Object.keys(KEY_PROFILES) as KeyProfile[]).map((id) => [id, PROFILE_LABELS[id]]),
+      (state) => state.nav.keys, (state, id) => { state.nav.keys = id; },
+    )),
+    h('div', { className: 'row' }, h('span', { className: 'label' }, 'Crans de zoom'), notchCount),
+  );
+
+  const toastText = h('pre', { className: 'console-output', role: 'status' });
+  const toast = h('div', { className: 'toast', hidden: true }, toastText,
+    button('Fermer', 'Fermer le message', () => { toast.hidden = true; }),
+  );
+  let toastTimer = 0;
+  function showToast(message: string, duration = 8000): void {
+    window.clearTimeout(toastTimer);
+    toastText.textContent = message;
+    toast.hidden = false;
+    if (duration > 0) toastTimer = window.setTimeout(() => { toast.hidden = true; }, duration);
+  }
+
+  const sizeInput = (value: number) => h('input', {
+    type: 'number', value: String(value), min: '1', max: String(MAX_EXPORT_SIDE), step: '1', required: true,
+  });
+  const exportWidth = sizeInput(DEFAULT_EXPORT_WIDTH);
+  const exportHeight = sizeInput(DEFAULT_EXPORT_HEIGHT);
+  const fdfMode = h('select', {},
+    h('option', { value: 'fdf-calc', textContent: 'FdF : valeurs de calcul (baa4736 à HEAD)' }),
+    h('option', { value: 'fdf-color', textContent: 'FdF : valeurs dérivées des couleurs (c36cd2b)' }),
+  );
+  let profileOfExport: KeyProfile | undefined;
+  syncs.push((state) => {
+    const profile = state.nav.keys;
+    if (profile !== profileOfExport) {
+      fdfMode.value = KEY_PROFILES[profile].save === 'fdf-color' ? 'fdf-color' : 'fdf-calc';
+      profileOfExport = profile;
+    }
+  });
+  let exportWorker: Worker | null = null;
+  let exporting = false;
+  const bmpButton = button('Enregistrer BMP', 'Télécharger la vue avec la palette fractol', () => runEffect('bmp'));
+  const fdfButton = button('Exporter FDF', 'Télécharger la grille du plan en format FdF',
+    () => runEffect(fdfMode.value === 'fdf-color' ? 'fdf-color' : 'fdf-calc'));
+  const exportSection = section('Export', 'export', false,
+    h('div', { className: 'grid2' }, field('Largeur (px)', exportWidth), field('Hauteur (px)', exportHeight)),
+    field('Variante FdF', fdfMode),
+    h('div', { className: 'row' }, bmpButton, fdfButton),
+    h('p', { className: 'hint' }, 'Recalcul en précision double. Le BMP utilise la palette fractol ; le FdF exporte la grille du plan à plat.'),
+  );
+  const finishExport = (): void => { exporting = bmpButton.disabled = fdfButton.disabled = false; };
+  function startExport(kind: ExportKind): void {
+    if (exporting) return;
+    if (!exportWidth.reportValidity() || !exportHeight.reportValidity()) {
+      showToast(`Dimensions d’export : choisissez des entiers de 1 à ${MAX_EXPORT_SIDE} pixels.`);
+      return;
+    }
+    if (exportWorker === null) {
+      exportWorker = new Worker(new URL('./export.worker.ts', import.meta.url), { type: 'module' });
+      exportWorker.onmessage = ({ data }: MessageEvent<ExportReply>) => {
+        finishExport();
+        if ('error' in data) {
+          showToast(`Échec de l’export : ${data.error}`);
+          return;
+        }
+        const url = URL.createObjectURL(new Blob([data.bytes], { type: data.mime }));
+        const link = h('a', { href: url, download: data.name });
+        link.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+        showToast(`Téléchargement : ${data.name}`);
+      };
+      exportWorker.onerror = () => {
+        exportWorker?.terminate();
+        exportWorker = null;
+        finishExport();
+        showToast('Le calcul de l’export a échoué.');
+      };
+    }
+    const { formula, fractol, plane, nav, mode, camera } = store.state;
+    exportWorker.postMessage({
+      kind, legacyBmpName: nav.keys === 'v2-cbe574f', formula, colors: fractol, plane,
+      camera: kind === 'bmp' && mode === 'sphere' ? camera : null,
+      width: exportWidth.valueAsNumber, height: exportHeight.valueAsNumber,
+    } satisfies ExportRequest);
+    exporting = bmpButton.disabled = fdfButton.disabled = true;
+    showToast('Calcul de l’export…', 0);
+  }
+
+  function runEffect(effect: KeyEffect): void {
+    switch (effect) {
+      case 'escape':
+        presetInput.value = APP_PRESET;
+        exportWidth.value = String(DEFAULT_EXPORT_WIDTH);
+        exportHeight.value = String(DEFAULT_EXPORT_HEIGHT);
+        toast.hidden = true;
+        store.reset();
+        break;
+      case 'print': {
+        const { formula, plane, fractol, fractolZoom } = store.state;
+        const { power, modf, c1, c2, burn, julia } = formula;
+        showToast(
+          `zoom: ${fractolZoom}, max_iter: ${plane.iterations}, power: ${power}, colorint: ${fractol.colorint}, ` +
+          `modf: ${modf}, c1: ${formatCDouble(c1)}, c2: ${formatCDouble(c2)}, burn: ${Number(burn)}, julia: ${Number(julia)}`,
+        );
+        break;
+      }
+      case 'print-palette': showToast(paletteDetails(), 12_000); break;
+      case 'resize': showToast('La fenêtre n’est pas redimensionnée dans le navigateur. Vous pouvez choisir les dimensions dans Export.'); break;
+      default: startExport(effect);
+    }
+  }
 
   const eyeAxis = (axis: 0 | 1 | 2, name: string) =>
     sliderRow(
@@ -270,19 +636,19 @@ export function mountPanel(parent: HTMLElement, store: Store, renderer: Renderer
   const keys = (...names: string[]) => h('dt', {}, ...names.flatMap((name, i) => [i === 0 ? '' : ' ', h('kbd', {}, name)]));
 
   const perf = h('span', { className: 'perf', textContent: '—', title: 'Temps de rendu d’une image et images dessinées par seconde' });
-  const deepBadge = h('span', {
-    className: 'badge deep',
-    textContent: 'précision étendue',
-    title: 'Zoom au-delà des flottants 32 bits : orbite de référence en haute précision sur le processeur, écarts itérés sur le GPU',
+  const pathBadge = h('span', { className: 'badge path', hidden: true });
+  const precisionBadge = h('span', {
+    className: 'badge warning', textContent: 'précision limitée',
+    title: 'À ce zoom, le calcul sur processeur ne distingue plus certains pixels en précision double.',
     hidden: true,
   });
   const busyBadge = h('span', {
     className: 'badge busy',
     textContent: 'calcul…',
-    title: 'Orbite de référence en cours de calcul ; l’image précédente reste affichée',
+    title: 'Calcul de l’image ou de l’orbite de référence en cours',
     hidden: true,
   });
-  const status = h('span', { className: 'status', role: 'status' }, deepBadge, busyBadge);
+  const status = h('span', { className: 'status', role: 'status' }, pathBadge, precisionBadge, busyBadge);
 
   const panel = h(
     'details',
@@ -291,6 +657,8 @@ export function mountPanel(parent: HTMLElement, store: Store, renderer: Renderer
     h(
       'div',
       { className: 'panel-body' },
+      presetsSection,
+      formulaSection,
       section(
         'Affichage',
         'display',
@@ -311,7 +679,7 @@ export function mountPanel(parent: HTMLElement, store: Store, renderer: Renderer
           ),
           (state) => `${Math.round(state.renderScale * 100)} %`,
         ),
-        h('div', { className: 'row' }, button('Réinitialiser', 'Revenir à l’état de départ (touche R)', () => store.reset())),
+        h('div', { className: 'row' }, button('Réinitialiser', 'Revenir à l’état de départ de l’application', () => runEffect('escape'))),
       ),
       section(
         'Plan complexe',
@@ -408,15 +776,18 @@ export function mountPanel(parent: HTMLElement, store: Store, renderer: Renderer
         'colors',
         true,
         field('Palette', paletteSelect),
-        h(
-          'div',
-          { className: 'palette-options' },
-          sliderRow('Cycle', 'Nombre d’itérations sur lequel la palette se répète', cycleInput, (state) => String(state.coloring.cycle)),
-          sliderRow('Décalage', 'Décalage de la palette le long du cycle', offsetInput, (state) => state.coloring.offset.toFixed(2)),
-          checkRow('Lissage', 'Compte d’itérations fractionnaire : supprime les bandes de couleur', smoothInput),
-          h('p', { className: 'hint' }, 'Le lissage s’écarte du calcul d’origine (rayon d’échappement plus grand).'),
+        fractolOptions,
+        when((state) => state.coloring.palette !== 'fractol',
+          h('div', { className: 'palette-options' },
+            sliderRow('Cycle', 'Nombre d’itérations sur lequel la palette se répète', cycleInput, (state) => String(state.coloring.cycle)),
+            sliderRow('Décalage', 'Décalage de la palette le long du cycle', offsetInput, (state) => state.coloring.offset.toFixed(2)),
+            smoothRow,
+            h('p', { className: 'hint' }, 'Le lissage s’écarte du calcul d’origine (rayon d’échappement plus grand).'),
+          ),
         ),
       ),
+      navigationSection,
+      exportSection,
       section(
         'Caméra',
         'camera',
@@ -509,6 +880,14 @@ export function mountPanel(parent: HTMLElement, store: Store, renderer: Renderer
           h('dd', {}, 'réinitialiser'),
           keys('M'),
           h('dd', {}, 'basculer sphère / plat'),
+          keys('H', 'V'),
+          h('dd', {}, 'afficher les paramètres ou les neuf premières couleurs'),
+        ),
+        h('p', { className: 'hint' },
+          'Selon le profil historique : 1–4, Z, Q, W, A, E et Tab modifient c1 et c2 ; P / O la puissance ; ' +
+          'B le navire ardent ; X / W le seuil ; J le type de fractale ; Espace la palette ; S enregistre. ' +
+          'Au pavé numérique : + / − pour les itérations, 4 / 5 pour la précision (Verr. Num. désactivé). ' +
+          'Cliquez sur l’image pour quitter un champ avant d’utiliser un raccourci.',
         ),
       ),
     ),
@@ -532,7 +911,14 @@ export function mountPanel(parent: HTMLElement, store: Store, renderer: Renderer
   sync();
 
   renderer.onStatus = (renderStatus) => {
-    deepBadge.hidden = renderStatus.path !== 'deep';
+    const path = PATH_LABELS[renderStatus.path];
+    pathBadge.hidden = path === undefined;
+    if (path) {
+      [pathBadge.textContent, pathBadge.title] = path;
+    }
+    precisionBadge.hidden = !('precisionLimited' in renderStatus && renderStatus.precisionLimited === true);
+    smoothApplies = !('smoothApplies' in renderStatus && renderStatus.smoothApplies === false);
+    syncSmoothing(store.state);
     busyBadge.hidden = !renderStatus.computing;
   };
 
@@ -579,14 +965,20 @@ export function mountPanel(parent: HTMLElement, store: Store, renderer: Renderer
     idleTimer = window.setTimeout(goIdle, PERF_IDLE_MS);
   };
 
-  parent.append(panel);
+  parent.append(panel, toast);
 
-  return () => {
-    unsubscribe();
-    cancelAnimationFrame(pendingSync);
-    window.clearTimeout(idleTimer);
-    renderer.onFrame = null;
-    renderer.onStatus = null;
-    panel.remove();
+  return {
+    runEffect,
+    dispose() {
+      unsubscribe();
+      cancelAnimationFrame(pendingSync);
+      window.clearTimeout(idleTimer);
+      window.clearTimeout(toastTimer);
+      exportWorker?.terminate();
+      renderer.onFrame = null;
+      renderer.onStatus = null;
+      panel.remove();
+      toast.remove();
+    },
   };
 }

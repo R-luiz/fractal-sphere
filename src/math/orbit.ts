@@ -1,6 +1,9 @@
-// Reference orbit of the deep render path: Z_0 = 0, Z_(n+1) = Z_n^2 + C, the original iteration,
-// computed in BigInt fixed point at the precision of the zoom, then stored in float32 for the GPU.
-import { bitLength, fixedToDouble } from './bigfixed';
+// Reference orbits of the deep render path, computed in BigInt fixed point at the precision of the
+// zoom, then stored in float32 for the GPU:
+// - referenceOrbitSteps: Z_0 = 0, Z_(n+1) = Z_n^2 + C, the original iteration;
+// - familyOrbitSteps: Z_(n+1) = fold(Z_n)^P + c, the formulas of ./deepFormula.ts.
+import { bitLength, doubleToFixed, fixedToDouble, splitDouble } from './bigfixed';
+import { FAMILY_ORBIT_ESCAPE, FAMILY_TINY_LIMIT } from './deepFormula';
 
 /** Entries per row of the orbit storage (and of the GPU texture that holds it). */
 export const ORBIT_ROW = 2048;
@@ -97,6 +100,156 @@ export function* referenceOrbitSteps(re: bigint, im: bigint, bits: number, maxIt
 /** referenceOrbitSteps run to completion. */
 export function computeReferenceOrbit(re: bigint, im: bigint, bits: number, maxIterations: number): ReferenceOrbit {
   const steps = referenceOrbitSteps(re, im, bits, maxIterations);
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
+/** What a family orbit iterates: z -> fold(z)^power + c (see DeepConfig in ./deepFormula.ts). */
+export interface OrbitFormula {
+  power: number;
+  burn: boolean;
+  julia: boolean;
+  /** The Julia constant (julia only). */
+  c1: number;
+  c2: number;
+}
+
+/**
+ * Four float32 per entry n: (x.re, x.im, e.re, e.im) with Z_n = x * 2^e per component; e = 0 and
+ * x = fround(Z_n) for a component of magnitude >= FAMILY_TINY_LIMIT or 0, else x in [1, 2).
+ * Two orbits share the storage: the orbit of the reference point (entries 0 .. last; for Julia
+ * Z_0 = the reference point, for the Mandelbrot type Z_0 = 0 and c = the reference point) and the
+ * orbit from Z_0 = 0 the pixels rebase onto (critBase .. critLast): the same one for the Mandelbrot
+ * type, the critical orbit of c after the first for Julia.
+ */
+export interface FamilyOrbit {
+  /** Its size is a whole number of ORBIT_ROW entries (the rest is padding). */
+  data: Float32Array;
+  /** Entries in use. */
+  length: number;
+  last: number;
+  critBase: number;
+  critLast: number;
+  /** Iterations both orbits serve: Infinity for one that reached |Z|^2 >= FAMILY_ORBIT_ESCAPE. */
+  covered: number;
+}
+
+/** Sufficient fractional bits to hold the double d exactly in fixed point. */
+export function exactFractionBits(d: number): number {
+  if (d === 0) return 0;
+  return Math.max(0, -splitDouble(d).exponent);
+}
+
+/**
+ * Computes the family orbits of the reference point (re + i im) / 2^bits with `bits` fractional bits
+ * of fixed point, each up to Z_maxIterations or its first entry with |Z|^2 >= FAMILY_ORBIT_ESCAPE
+ * (included); the Julia constant is rounded to `bits` (exact with exactFractionBits bits or more).
+ * Each orbit holds at most ORBIT_MAX_ENTRIES entries, half that for Julia (two orbits).
+ * Yields every few hundred entries so a worker can give way to newer requests.
+ */
+export function* familyOrbitSteps(
+  re: bigint,
+  im: bigint,
+  bits: number,
+  maxIterations: number,
+  formula: OrbitFormula,
+): Generator<void, FamilyOrbit> {
+  const cap = formula.julia ? ORBIT_MAX_ENTRIES / 2 : ORBIT_MAX_ENTRIES;
+  const steps = Math.max(0, Math.min(Math.floor(maxIterations), cap - 1));
+  const total = formula.julia ? 2 * (steps + 1) : steps + 1;
+  let data = new Float32Array(4 * ORBIT_ROW * Math.min(16, Math.ceil(total / ORBIT_ROW)));
+  const B = BigInt(bits);
+  const B1 = BigInt(bits - 1);
+  const escape = BigInt(FAMILY_ORBIT_ESCAPE) << (2n * B);
+  const power = formula.power;
+  const burn = formula.burn;
+  // Doubles from the fixed point: shifted to 120 fractional bits first, so Number() never overflows.
+  const toDoubleShift = bits > 120 ? BigInt(bits - 120) : 0n;
+  const toDoubleScale = bits > 120 ? 2 ** -120 : 2 ** -bits;
+
+  /** Stores Z_i = (x + i y) / 2^bits as entry i, growing the storage when needed. */
+  const store = (i: number, x: bigint, y: bigint): void => {
+    if (4 * (i + 1) > data.length) {
+      const grown = new Float32Array(Math.min(2 * data.length, 4 * ORBIT_ROW * Math.ceil(total / ORBIT_ROW)));
+      grown.set(data);
+      data = grown;
+    }
+    storeComponent(4 * i, x);
+    storeComponent(4 * i + 1, y);
+  };
+  const storeComponent = (i: number, v: bigint): void => {
+    const d = Number(toDoubleShift ? v >> toDoubleShift : v) * toDoubleScale;
+    if (v === 0n || Math.abs(d) >= FAMILY_TINY_LIMIT) {
+      data[i] = d;
+      data[i + 2] = 0;
+      return;
+    }
+    // Exponent from the exact fixed point (d lacks the bits).
+    const e = bitLength(v) - 1 - bits;
+    data[i] = fixedToDouble(v, -bits - e);
+    data[i + 2] = e;
+  };
+
+  /** The orbit of Z_0 = (x + i y) / 2^bits from entry `base`; returns its last entry and whether that one escaped. */
+  function* orbit(x: bigint, y: bigint, cx: bigint, cy: bigint, base: number): Generator<void, [number, boolean]> {
+    store(base, x, y);
+    for (let n = 0; ; n++) {
+      const x2 = x * x;
+      const y2 = y * y;
+      if (x2 + y2 >= escape) return [base + n, true];
+      if (n === steps) return [base + n, false];
+      // fold(Z)^P by binary powering (the C multiplies P - 1 times: the same value), then + c. The
+      // first squaring of fold(Z) reuses x2 and y2.
+      let bx = burn && x < 0n ? -x : x;
+      let by = burn && y < 0n ? -y : y;
+      let px = 0n;
+      let py = 0n;
+      let started = false;
+      let squares = 0;
+      for (let p = power; ; ) {
+        if (p & 1) {
+          if (started) {
+            const t = (px * bx - py * by) >> B;
+            py = (px * by + py * bx) >> B;
+            px = t;
+          } else {
+            px = bx;
+            py = by;
+            started = true;
+          }
+        }
+        p >>= 1;
+        if (p === 0) break;
+        const t = squares++ === 0 ? (x2 - y2) >> B : (bx * bx - by * by) >> B;
+        by = (bx * by) >> B1;
+        bx = t;
+      }
+      x = px + cx;
+      y = py + cy;
+      const i = base + n + 1;
+      store(i, x, y);
+      if (i % STEPS_PER_YIELD === 0) yield;
+    }
+  }
+
+  if (!formula.julia) {
+    const [last, escaped] = yield* orbit(0n, 0n, re, im, 0);
+    return { data, length: last + 1, last, critBase: 0, critLast: last, covered: escaped ? Infinity : last };
+  }
+  const cx = doubleToFixed(formula.c1, bits);
+  const cy = doubleToFixed(formula.c2, bits);
+  const [last, escaped] = yield* orbit(re, im, cx, cy, 0);
+  const critBase = last + 1;
+  const [critLast, critEscaped] = yield* orbit(0n, 0n, cx, cy, critBase);
+  const covered = Math.min(escaped ? Infinity : last, critEscaped ? Infinity : critLast - critBase);
+  return { data, length: critLast + 1, last, critBase, critLast, covered };
+}
+
+/** familyOrbitSteps run to completion. */
+export function computeFamilyOrbit(re: bigint, im: bigint, bits: number, maxIterations: number, formula: OrbitFormula): FamilyOrbit {
+  const steps = familyOrbitSteps(re, im, bits, maxIterations, formula);
   for (;;) {
     const step = steps.next();
     if (step.done) return step.value;

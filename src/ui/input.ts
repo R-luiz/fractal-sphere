@@ -1,8 +1,9 @@
-// Pointer, wheel and keyboard controls of the view. Every change goes through `store.update`, and
-// the plane only ever moves through `zoomAt` and `pan` of src/math/deep.ts.
-import { autoIterations, pan, zoomAt, zoomLog10 } from '../math/deep';
+// Pointer, wheel and keyboard controls of the view. Changes go through `store.update`.
+import { stepKochDepth, type KeyEffect } from '../fractol/navigation';
+import { pan, zoomAt, zoomLog10 } from '../math/deep';
 import { screenToPlanePixel } from '../render/camera';
-import { MAX_FOV, MIN_FOV, type AppState, type Store } from '../state';
+import { MAX_FOV, MIN_FOV, type Store } from '../state';
+import { followZoom, historicalWheel, MAX_KOCH_DEPTH, routeFractolKey } from './fractolState';
 
 /** Iteration step of the original's + and - keys. */
 export const ITERATION_STEP = 100;
@@ -38,11 +39,6 @@ const SHIFT_CODES: Readonly<Record<string, true>> = { ShiftLeft: true, ShiftRigh
 const KEY_PAN: Readonly<Record<string, readonly [number, number]>> = {
   KeyA: [-KEY_PAN_STEP, 0],
   KeyD: [KEY_PAN_STEP, 0],
-  ArrowLeft: [-KEY_PAN_STEP, 0],
-  ArrowRight: [KEY_PAN_STEP, 0],
-  // Plane row 0 is the top of the image, so looking further up lowers yMin.
-  ArrowUp: [0, -KEY_PAN_STEP],
-  ArrowDown: [0, KEY_PAN_STEP],
 };
 const NON_TEXT_INPUTS: Readonly<Record<string, true>> = {
   range: true,
@@ -70,16 +66,11 @@ export function clampFov(fov: number): number {
   return clamp(fov, MIN_FOV, MAX_FOV);
 }
 
-/** With automatic iterations on, sets the iteration count for the current depth. Call in the `store.update` of any zoom change. */
-export function followZoom(state: AppState): void {
-  if (state.autoIterations) state.plane.iterations = autoIterations(state.plane);
-}
-
 /**
  * Plane zoom by `factor` (above 1 zooms in) keeping the point at plane pixel (px, py) in place.
  * Unlimited inward; outward it stops at MIN_ZOOM_LOG10.
  */
-export function zoomPlane(store: Store, factor: number, px: number, py: number): void {
+export function zoomPlane(store: Store, factor: number, px: number, py: number, notch: number = 0): void {
   if (factor < 1) {
     const limit = 10 ** (MIN_ZOOM_LOG10 - zoomLog10(store.state.plane));
     if (limit >= 1) return;
@@ -88,6 +79,7 @@ export function zoomPlane(store: Store, factor: number, px: number, py: number):
   if (factor === 1 || !Number.isFinite(factor)) return;
   store.update((state) => {
     zoomAt(state.plane, factor, px, py);
+    state.fractolZoom += notch;
     followZoom(state);
   });
 }
@@ -111,16 +103,20 @@ function isTextEntry(target: EventTarget | null): boolean {
 }
 
 /** Attaches the view controls to the canvas. Returns a function that removes them. */
-export function attachInput(canvas: HTMLCanvasElement, store: Store): () => void {
+export function attachInput(canvas: HTMLCanvasElement, store: Store, onEffect: (effect: KeyEffect) => void): () => void {
   const listeners = new AbortController();
   const options = { signal: listeners.signal };
 
-  /** Plane zoom about the plane point seen under a client position, which stays under it. */
-  function zoomAtClient(clientX: number, clientY: number, factor: number): void {
+  function clientToPlane(clientX: number, clientY: number): [number, number] {
     const rect = canvas.getBoundingClientRect();
     const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
     const ny = 1 - ((clientY - rect.top) / rect.height) * 2;
-    const [px, py] = screenToPlanePixel(store.state, nx, ny, rect.width / rect.height);
+    return screenToPlanePixel(store.state, nx, ny, rect.width / rect.height);
+  }
+
+  /** Plane zoom about the plane point seen under a client position, which stays under it. */
+  function zoomAtClient(clientX: number, clientY: number, factor: number): void {
+    const [px, py] = clientToPlane(clientX, clientY);
     zoomPlane(store, factor, px, py);
   }
 
@@ -216,8 +212,8 @@ export function attachInput(canvas: HTMLCanvasElement, store: Store): () => void
   canvas.addEventListener('lostpointercapture', release, options);
   canvas.addEventListener('contextmenu', (event) => event.preventDefault(), options);
 
-  // Wheel: plane zoom under the cursor, proportional to the wheel travel; in sphere mode, Ctrl or
-  // Shift turns it into the field of view.
+  // Ctrl or Shift keeps the field-of-view control in sphere mode. Otherwise the chosen wheel
+  // profile drives the plane, or (for Koch) the number of subdivisions.
   canvas.addEventListener(
     'wheel',
     (event) => {
@@ -234,7 +230,16 @@ export function attachInput(canvas: HTMLCanvasElement, store: Store): () => void
         });
         return;
       }
-      zoomAtClient(event.clientX, event.clientY, Math.exp(-delta * ZOOM_PER_WHEEL_PX));
+      const { nav, formula } = store.state;
+      const dir = delta < 0 ? 1 : -1;
+      if (formula.kind === 'koch') {
+        const next = stepKochDepth(formula, dir);
+        if (next !== formula && next.kochDepth <= MAX_KOCH_DEPTH) store.update((state) => { state.formula = next; });
+        return;
+      }
+      const [px, py] = clientToPlane(event.clientX, event.clientY);
+      if (nav.wheel === 'smooth') zoomPlane(store, Math.exp(-delta * ZOOM_PER_WHEEL_PX), px, py, dir);
+      else store.update((state) => historicalWheel(state, dir, px, py));
     },
     { signal: listeners.signal, passive: false },
   );
@@ -269,6 +274,18 @@ export function attachInput(canvas: HTMLCanvasElement, store: Store): () => void
         return;
       }
       if (event.ctrlKey || event.metaKey || event.altKey || isTextEntry(event.target)) return;
+      // Focus navigation and widget controls take priority over historical Tab, Space and arrows.
+      if ((event.key === 'Tab' || event.key === ' ' || event.key.startsWith('Arrow')) &&
+          event.target instanceof Element && event.target.closest('input, button, summary, select, textarea, a[href]')) return;
+      if (event.key === 'Tab' && event.shiftKey) return;
+
+      const routed = routeFractolKey(store.state, event.key, event.code);
+      if (routed) {
+        event.preventDefault();
+        if (routed.state !== store.state) store.update((state) => Object.assign(state, routed.state));
+        if (routed.effect) onEffect(routed.effect);
+        return;
+      }
 
       if (KEY_ZOOM_CODES[event.code]) {
         event.preventDefault();
@@ -282,14 +299,6 @@ export function attachInput(canvas: HTMLCanvasElement, store: Store): () => void
 
       const panStep = KEY_PAN[event.code];
       if (panStep) {
-        // Sliders, buttons and the panel toggle keep the arrows for themselves.
-        if (
-          event.code.startsWith('Arrow') &&
-          event.target instanceof Element &&
-          event.target.closest('input, button, summary, select, textarea, a[href]') !== null
-        ) {
-          return;
-        }
         event.preventDefault();
         store.update((state) => pan(state.plane, panStep[0], panStep[1]));
         return;
@@ -298,7 +307,9 @@ export function attachInput(canvas: HTMLCanvasElement, store: Store): () => void
       // Characters (event.key) for the rest, so the labels on the keys match on any layout.
       if (event.key === '+' || event.key === '=' || event.code === 'NumpadAdd') stepIterations(store, 1);
       else if (event.key === '-' || event.code === 'NumpadSubtract') stepIterations(store, -1);
-      else if (event.key === 'r' || event.key === 'R') store.reset();
+      else if (event.key === 'r' || event.key === 'R') onEffect('escape');
+      else if (event.key === 'h' || event.key === 'H') onEffect('print');
+      else if (event.key === 'v' || event.key === 'V') onEffect('print-palette');
       else if (event.key === 'm' || event.key === 'M')
         store.update((state) => {
           state.mode = state.mode === 'sphere' ? 'flat' : 'sphere';

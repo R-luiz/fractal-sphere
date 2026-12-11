@@ -1,3 +1,6 @@
+import { DEFAULT_FRACTOL_COLORS, type FractolColors } from './fractol/colorTypes';
+import { ORIGINAL_FORMULA, type Formula, type FractolNav } from './fractol/types';
+
 /** 'sphere': the 2D image wraps the inside of a unit sphere. 'flat': the original 2D display. */
 export type ViewMode = 'sphere' | 'flat';
 
@@ -39,6 +42,8 @@ export const PALETTES = [
   { id: 'ocean', label: 'Océan' },
   { id: 'rainbow', label: 'Arc-en-ciel' },
   { id: 'twilight', label: 'Crépuscule' },
+  // The palette of the fractol programs: a table indexed by the calc result, built from AppState.fractol.
+  { id: 'fractol', label: 'fractol (palette d’origine)' },
 ] as const;
 export type PaletteId = (typeof PALETTES)[number]['id'];
 
@@ -62,6 +67,14 @@ export interface AppState {
   coloring: Coloring;
   /** When on, plane.iterations follows the zoom depth (see autoIterations in src/math/deep.ts). */
   autoIterations: boolean;
+  /** The iteration each pixel runs (formula, power, constants, bailout): see src/fractol/types.ts. */
+  formula: Formula;
+  /** Colours of the fractol programs; drawn when coloring.palette is 'fractol'. */
+  fractol: FractolColors;
+  /** Which original behaviour the wheel, the arrow keys and the automatic iteration count follow. */
+  nav: FractolNav;
+  /** Historical zoom counter: one step per wheel notch that changes the plane. */
+  fractolZoom: number;
   /** Rendered pixels per CSS pixel, as a fraction of devicePixelRatio (0.25 to 1). */
   renderScale: number;
 }
@@ -86,6 +99,10 @@ export function defaultState(): AppState {
     camera: { yaw: 0, pitch: 0, fov: 1.75, position: [0, 0, 0] },
     coloring: { palette: 'twilight', cycle: 64, offset: 0, smooth: false },
     autoIterations: true,
+    formula: { ...ORIGINAL_FORMULA },
+    fractol: { ...DEFAULT_FRACTOL_COLORS },
+    nav: { wheel: 'smooth', pan: 'view', auto: 'depth', keys: 'app' },
+    fractolZoom: 0,
     renderScale: 1,
   };
 }
