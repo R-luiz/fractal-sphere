@@ -5,9 +5,10 @@ import {
   type KeyEffect, type KeyState, type ViewBounds,
 } from '../fractol/navigation';
 import { PRESETS, type Preset } from '../fractol/presets';
+import type { Spot } from '../fractol/spots';
 import type { PanStep } from '../fractol/types';
 import { doubleToFixed, fixedToDouble, ldexp } from '../math/bigfixed';
-import { autoIterations, pan, zoomAt } from '../math/deep';
+import { autoIterations, pan, setCenterFromDecimal, setZoomLog10, zoomAt } from '../math/deep';
 import { defaultState, type AppState, type DeepPlane } from '../state';
 
 // A unit view lets the C rules express a relative pan or zoom without rounding the actual center
@@ -16,6 +17,9 @@ const UNIT_VIEW: ViewBounds = { xmin: 0, xmax: 1, ymin: 0, ymax: 1 };
 const KEYPAD_LEFT = keysymOf('ArrowLeft', 'Numpad4');
 const KOCH_PRESET = PRESETS.find(({ formula }) => formula.kind === 'koch')!;
 export const MAX_KOCH_DEPTH = 9;
+// fractol 57feb0f..8a4a43e read an uninitialised max_iter (0 in the presets): such a view opens with
+// the 20 iterations f428fce hard-codes for Mandelbrot and Julia, and the keys raise it as in the C.
+const UNINITIALISED_MAX_ITER = 20;
 
 function planeWithView(plane: DeepPlane, { xmin, xmax, ymin, ymax }: ViewBounds): DeepPlane {
   const width = xmax - xmin;
@@ -83,11 +87,24 @@ export function applyPreset(state: AppState, preset?: Preset): AppState {
   }
   // The drawing buffer and the app's coordinate grid are independent of the C window size.
   const plane = planeWithView(state.plane, preset.view);
-  plane.iterations = Math.max(1, preset.maxIter);
+  plane.iterations = preset.maxIter > 0 ? preset.maxIter : UNINITIALISED_MAX_ITER;
   return {
     ...state, formula: { ...preset.formula }, plane, autoIterations: preset.nav.auto !== 'depth',
     fractol: { ...COLOR_PROGRAMS[preset.colors] }, coloring: { ...state.coloring, palette: 'fractol' },
     nav: { ...preset.nav }, fractolZoom: 0,
+  };
+}
+
+/** The app's own navigation and palette, centred on `spot` at its depth. */
+export function applySpot(state: AppState, spot: Spot): AppState {
+  const defaults = defaultState();
+  const plane = { ...defaults.plane, width: state.plane.width, height: state.plane.height, iterations: spot.iterations };
+  setCenterFromDecimal(plane, spot.re, spot.im);
+  setZoomLog10(plane, spot.zoom);
+  const palette = state.coloring.palette === 'fractol' ? defaults.coloring.palette : state.coloring.palette;
+  return {
+    ...state, formula: { ...spot.formula }, plane, autoIterations: false,
+    coloring: { ...state.coloring, palette }, nav: defaults.nav, fractolZoom: 0,
   };
 }
 

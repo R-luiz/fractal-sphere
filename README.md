@@ -13,6 +13,8 @@ en zoomant. Le panneau en haut à droite règle le plan, les itérations, les co
 Les préréglages de `fractol`, `fractol-V2`, `simple_fractol` et `fractolhome` rétablissent leurs formules,
 vues, palettes et commandes. On peut aussi combiner les variantes : Mandelbrot, Julia, navire ardent,
 Newton (trois polynômes) et Koch, avec puissances, constantes, seuils et indices de couleur réglables.
+Le groupe « Navire ardent — lieux à explorer » mène aux mini-navires du Burning Ship, de la nef principale
+jusqu’à un mini-navire de période 122 à × 10⁵⁵.
 
 ## Lancer
 

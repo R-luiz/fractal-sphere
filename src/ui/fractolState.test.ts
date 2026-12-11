@@ -2,10 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { COLOR_PROGRAMS } from '../fractol/colors';
 import { applyKey, keysymOf, type ViewBounds } from '../fractol/navigation';
 import { PRESETS } from '../fractol/presets';
+import { SHIP_SPOTS } from '../fractol/spots';
 import { fixedToDouble } from '../math/bigfixed';
-import { setCenterFromDecimal, setZoomLog10 } from '../math/deep';
+import { centerToDecimal, setCenterFromDecimal, setZoomLog10, zoomLog10 } from '../math/deep';
 import { defaultState } from '../state';
-import { applyPreset, fromKeyState, historicalWheel, routeFractolKey, toKeyState } from './fractolState';
+import { applyPreset, applySpot, fromKeyState, historicalWheel, routeFractolKey, toKeyState } from './fractolState';
 
 function expectView(actual: ViewBounds, expected: ViewBounds): void {
   expect(actual.xmin).toBeCloseTo(expected.xmin, 13);
@@ -26,7 +27,7 @@ it('applies each historical preset without changing the existing display grid or
     const state = applyPreset(base, preset);
     const keys = toKeyState(state);
     expectView(keys.view, preset.view);
-    expect(keys).toMatchObject({ width: 700, height: 432, formula: preset.formula, maxIter: Math.max(1, preset.maxIter), zoom: 0 });
+    expect(keys).toMatchObject({ width: 700, height: 432, formula: preset.formula, maxIter: preset.maxIter || 20, zoom: 0 });
     expect(state).toMatchObject({
       mode: 'flat', renderScale: 0.75, camera: { yaw: 0.2 }, nav: preset.nav,
       autoIterations: preset.nav.auto !== 'depth', coloring: { palette: 'fractol' }, fractol: COLOR_PROGRAMS[preset.colors],
@@ -44,6 +45,20 @@ it('switches back to the original formula and zoom without changing the display 
   const state = applyPreset(historical);
   expectView(toKeyState(state).view, { xmin: -2, xmax: 1.5, ymin: -1.5, ymax: 1.5 });
   expect(state).toMatchObject({ mode: 'flat', formula: base.formula, coloring: base.coloring, nav: base.nav, fractolZoom: 0, autoIterations: true });
+});
+
+it('opens the deepest Burning Ship spot on its nucleus, at its depth, with the app navigation', () => {
+  const spot = SHIP_SPOTS.at(-1)!;
+  const base = applyPreset(defaultState(), PRESETS[0]!);
+  const state = applySpot(base, spot);
+  expect(zoomLog10(state.plane)).toBeCloseTo(spot.zoom, 9);
+  const center = centerToDecimal(state.plane);
+  expect(spot.re.startsWith(center.re.slice(0, spot.zoom + 4))).toBe(true);
+  expect(spot.im.startsWith(center.im.slice(0, spot.zoom + 4))).toBe(true);
+  expect(state).toMatchObject({
+    formula: spot.formula, autoIterations: false, nav: defaultState().nav,
+    coloring: { palette: defaultState().coloring.palette }, plane: { iterations: spot.iterations },
+  });
 });
 
 describe('KeyState bridge', () => {

@@ -4,13 +4,14 @@ import { COLOR_PROGRAMS, describePalette, PALETTE_ALGOS, rebootColors, spaceColo
 import { formatCDouble } from '../fractol/export';
 import { KEY_PROFILES, type KeyEffect } from '../fractol/navigation';
 import { PRESETS } from '../fractol/presets';
+import { SHIP_SPOTS } from '../fractol/spots';
 import type { Formula, KeyProfile } from '../fractol/types';
 import { centerToDecimal, pan, setCenterFromDecimal, setZoomLog10, zoomLog10 } from '../math/deep';
 import type { Vec3 } from '../render/camera';
 import type { Renderer } from '../render/renderer';
 import { defaultState, MAX_EYE_DISTANCE, MAX_FOV, MIN_FOV, PALETTES, type AppState, type DeepPlane, type Store, type ViewMode } from '../state';
 import type { ExportKind, ExportReply, ExportRequest } from './export.worker';
-import { applyPreset, followZoom, MAX_KOCH_DEPTH, withFormulaType, type FormulaType } from './fractolState';
+import { applyPreset, applySpot, followZoom, MAX_KOCH_DEPTH, withFormulaType, type FormulaType } from './fractolState';
 import { clamp, clampFov, ITERATION_STEP, MIN_ZOOM_LOG10, stepIterations, wrapAngle, zoomPlane } from './input';
 
 const DEG = 180 / Math.PI;
@@ -282,6 +283,9 @@ export function mountPanel(parent: HTMLElement, store: Store, renderer: Renderer
   });
 
   const presetInput = h('select', {}, h('option', { value: APP_PRESET, textContent: 'Application (z² + c d’origine)' }));
+  const spots = h('optgroup', { label: 'Navire ardent — lieux à explorer' });
+  for (const spot of SHIP_SPOTS) spots.append(h('option', { value: spot.id, textContent: spot.label }));
+  presetInput.append(spots);
   const repositories = new Map<string, HTMLOptGroupElement>();
   for (const preset of PRESETS) {
     const repo = preset.source.slice(0, preset.source.indexOf('@'));
@@ -294,8 +298,9 @@ export function mountPanel(parent: HTMLElement, store: Store, renderer: Renderer
     group.append(h('option', { value: preset.id, textContent: preset.label, title: preset.source }));
   }
   const selectPreset = (): void => {
+    const spot = SHIP_SPOTS.find(({ id }) => id === presetInput.value);
     const preset = PRESETS.find(({ id }) => id === presetInput.value);
-    store.update((state) => Object.assign(state, applyPreset(state, preset)));
+    store.update((state) => Object.assign(state, spot ? applySpot(state, spot) : applyPreset(state, preset)));
     exportWidth.value = String(preset?.width ?? DEFAULT_EXPORT_WIDTH);
     exportHeight.value = String(preset?.height ?? DEFAULT_EXPORT_HEIGHT);
   };
