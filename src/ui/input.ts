@@ -1,31 +1,43 @@
 // Pointer, wheel and keyboard controls of the view. Every change goes through `store.update`, and
-// the plane only ever moves through the original `zoom`, `pan` and `pixelToComplex`.
-import { pan, pixelToComplex, zoom } from '../math/fractal';
-import { cameraBasis, screenToPlanePixel, type Vec3 } from '../render/camera';
-import { MAX_EYE_DISTANCE, MAX_FOV, MIN_FOV, type Store } from '../state';
+// the plane only ever moves through `zoomAt` and `pan` of src/math/deep.ts.
+import { autoIterations, pan, zoomAt, zoomLog10 } from '../math/deep';
+import { screenToPlanePixel } from '../render/camera';
+import { MAX_FOV, MIN_FOV, type AppState, type Store } from '../state';
 
 /** Iteration step of the original's + and - keys. */
 export const ITERATION_STEP = 100;
-/** Plane zoom factor of one wheel notch or pinch step; above 1 zooms in, as in the original `zoom`. */
-const PLANE_ZOOM_STEP = 1.25;
-/** Fraction of the plane range one arrow key press pans. */
+/** Zooming out stops here: about the starting view (zoomLog10 0). Zooming in has no limit. */
+export const MIN_ZOOM_LOG10 = -0.5;
+/** Plane zoom per wheel pixel: exp(100 * k) = 1.5, so one mouse notch zooms x1.5. */
+const ZOOM_PER_WHEEL_PX = Math.log(1.5) / 100;
+/** Plane zoom of a double click or double tap. */
+const DOUBLE_TAP_ZOOM = 2;
+/** Longest time, in ms, between the two releases of a double click or double tap. */
+const DOUBLE_TAP_MS = 450;
+/** Farthest apart, in CSS pixels, the two taps of a double tap may be. */
+const DOUBLE_TAP_PX = 24;
+/** A press that moves farther than this, in CSS pixels, is a drag, not a tap. */
+const TAP_SLOP_PX = 8;
+/** Held W / S zoom speed, as ln(magnification) per second: x2 every 0.5 s. */
+const KEY_ZOOM_PER_S = Math.log(4);
+/** Held W / S speed multiplier while Shift is down. */
+const KEY_ZOOM_FAST = 4;
+/** Longest frame step of the key zoom loop, so a stalled tab does not jump the zoom. */
+const MAX_KEY_DT = 0.1;
+/** Fraction of the plane range one pan key press moves. */
 const KEY_PAN_STEP = 0.05;
-/** Wheel travel, in pixels, that makes one plane zoom step: trackpads send many small deltas. */
-const WHEEL_NOTCH_PX = 40;
-/** A longer pause between wheel events starts a new notch. */
-const WHEEL_IDLE_MS = 250;
 /** Pixels per wheel line (3 lines, the usual notch, count as 100 pixels). */
 const WHEEL_LINE_PX = 100 / 3;
 /** Field of view multiplier per wheel pixel: exp(100 * 0.0015) is about 1.16 per mouse notch. */
 const FOV_PER_WHEEL_PX = 0.0015;
-/** Eye speed, in sphere radii per second. */
-const EYE_SPEED = 0.5;
-/** Longest frame step of the movement loop, so a stalled tab does not jump the eye. */
-const MAX_MOVE_DT = 0.1;
 const HALF_PI = Math.PI / 2;
 
-const MOVE_CODES: Readonly<Record<string, true>> = { KeyW: true, KeyA: true, KeyS: true, KeyD: true, Space: true, ShiftLeft: true };
-const ARROW_PAN: Readonly<Record<string, readonly [number, number]>> = {
+/** Physical keys (event.code): W A S D on QWERTY are Z Q S D on AZERTY. */
+const KEY_ZOOM_CODES: Readonly<Record<string, true>> = { KeyW: true, KeyS: true };
+const SHIFT_CODES: Readonly<Record<string, true>> = { ShiftLeft: true, ShiftRight: true };
+const KEY_PAN: Readonly<Record<string, readonly [number, number]>> = {
+  KeyA: [-KEY_PAN_STEP, 0],
+  KeyD: [KEY_PAN_STEP, 0],
   ArrowLeft: [-KEY_PAN_STEP, 0],
   ArrowRight: [KEY_PAN_STEP, 0],
   // Plane row 0 is the top of the image, so looking further up lowers yMin.
@@ -58,17 +70,32 @@ export function clampFov(fov: number): number {
   return clamp(fov, MIN_FOV, MAX_FOV);
 }
 
-/** Pulls a point outside the ball of radius MAX_EYE_DISTANCE back onto its surface. */
-export function clampEye(p: Vec3): Vec3 {
-  const length = Math.hypot(p[0], p[1], p[2]);
-  if (length <= MAX_EYE_DISTANCE) return p;
-  const k = MAX_EYE_DISTANCE / length;
-  return [p[0] * k, p[1] * k, p[2] * k];
+/** With automatic iterations on, sets the iteration count for the current depth. Call in the `store.update` of any zoom change. */
+export function followZoom(state: AppState): void {
+  if (state.autoIterations) state.plane.iterations = autoIterations(state.plane);
 }
 
-/** The original's + and - keys: iterations += or -= 100, without any bound. */
+/**
+ * Plane zoom by `factor` (above 1 zooms in) keeping the point at plane pixel (px, py) in place.
+ * Unlimited inward; outward it stops at MIN_ZOOM_LOG10.
+ */
+export function zoomPlane(store: Store, factor: number, px: number, py: number): void {
+  if (factor < 1) {
+    const limit = 10 ** (MIN_ZOOM_LOG10 - zoomLog10(store.state.plane));
+    if (limit >= 1) return;
+    factor = Math.max(factor, limit);
+  }
+  if (factor === 1 || !Number.isFinite(factor)) return;
+  store.update((state) => {
+    zoomAt(state.plane, factor, px, py);
+    followZoom(state);
+  });
+}
+
+/** The original's + and - keys: iterations += or -= 100, without any bound. The count becomes manual. */
 export function stepIterations(store: Store, direction: 1 | -1): void {
   store.update((state) => {
+    state.autoIterations = false;
     state.plane.iterations += direction * ITERATION_STEP;
   });
 }
@@ -88,21 +115,20 @@ export function attachInput(canvas: HTMLCanvasElement, store: Store): () => void
   const listeners = new AbortController();
   const options = { signal: listeners.signal };
 
-  /** Plane zoom about the plane point seen under a client position; `zoom` recenters on it. */
-  function zoomPlaneAt(clientX: number, clientY: number, factor: number): void {
+  /** Plane zoom about the plane point seen under a client position, which stays under it. */
+  function zoomAtClient(clientX: number, clientY: number, factor: number): void {
     const rect = canvas.getBoundingClientRect();
     const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
     const ny = 1 - ((clientY - rect.top) / rect.height) * 2;
-    store.update((state) => {
-      const [px, py] = screenToPlanePixel(state, nx, ny, rect.width / rect.height);
-      const [re, im] = pixelToComplex(state.plane, px, py);
-      zoom(state.plane, factor, re, im);
-    });
+    const [px, py] = screenToPlanePixel(store.state, nx, ny, rect.width / rect.height);
+    zoomPlane(store, factor, px, py);
   }
 
-  // Pointers: one drags (look around or pan), two pinch (field of view or plane zoom).
-  const pointers = new Map<number, { x: number; y: number }>();
-  let pinchTravel = 0;
+  // Pointers: one drags (look around or pan), two pinch (plane zoom); two quick taps zoom x2.
+  const pointers = new Map<number, { x: number; y: number; startX: number; startY: number }>();
+  /** The current gesture had two pointers down at some point: it is a pinch, never a tap. */
+  let pinched = false;
+  let lastTap: { time: number; x: number; y: number } | null = null;
 
   function drag(dx: number, dy: number): void {
     if (dx === 0 && dy === 0) return;
@@ -120,20 +146,18 @@ export function attachInput(canvas: HTMLCanvasElement, store: Store): () => void
     });
   }
 
-  function pinch(before: number, after: number, midX: number, midY: number): void {
-    if (before === 0 || after === 0) return;
-    if (store.state.mode === 'sphere') {
-      store.update((state) => {
-        state.camera.fov = clampFov((state.camera.fov * before) / after);
-      });
+  function tap(event: PointerEvent): void {
+    const previous = lastTap;
+    if (
+      previous &&
+      event.timeStamp - previous.time <= DOUBLE_TAP_MS &&
+      Math.hypot(event.clientX - previous.x, event.clientY - previous.y) <= DOUBLE_TAP_PX
+    ) {
+      lastTap = null;
+      zoomAtClient(event.clientX, event.clientY, DOUBLE_TAP_ZOOM);
       return;
     }
-    // Flat mode: one recentering plane zoom per pinch step, like the wheel notches.
-    pinchTravel += Math.log(after / before);
-    if (Math.abs(pinchTravel) < Math.log(PLANE_ZOOM_STEP)) return;
-    const factor = pinchTravel > 0 ? PLANE_ZOOM_STEP : 1 / PLANE_ZOOM_STEP;
-    pinchTravel = 0;
-    zoomPlaneAt(midX, midY, factor);
+    lastTap = { time: event.timeStamp, x: event.clientX, y: event.clientY };
   }
 
   canvas.addEventListener(
@@ -144,8 +168,9 @@ export function attachInput(canvas: HTMLCanvasElement, store: Store): () => void
       const focused = document.activeElement;
       if (focused instanceof HTMLElement && focused !== canvas) focused.blur();
       canvas.setPointerCapture(event.pointerId);
-      pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-      pinchTravel = 0;
+      if (pointers.size === 0) pinched = false;
+      pointers.set(event.pointerId, { x: event.clientX, y: event.clientY, startX: event.clientX, startY: event.clientY });
+      if (pointers.size > 1) pinched = true;
       canvas.classList.add('dragging');
     },
     options,
@@ -163,7 +188,7 @@ export function attachInput(canvas: HTMLCanvasElement, store: Store): () => void
           if (id === event.pointerId) continue;
           const before = Math.hypot(moved.x - other.x, moved.y - other.y);
           const after = Math.hypot(event.clientX - other.x, event.clientY - other.y);
-          pinch(before, after, (event.clientX + other.x) / 2, (event.clientY + other.y) / 2);
+          if (before > 0 && after > 0) zoomAtClient((event.clientX + other.x) / 2, (event.clientY + other.y) / 2, after / before);
         }
       }
       moved.x = event.clientX;
@@ -174,18 +199,25 @@ export function attachInput(canvas: HTMLCanvasElement, store: Store): () => void
 
   const release = (event: PointerEvent): void => {
     if (!pointers.delete(event.pointerId)) return;
-    pinchTravel = 0;
     if (pointers.size === 0) canvas.classList.remove('dragging');
   };
-  canvas.addEventListener('pointerup', release, options);
+  canvas.addEventListener(
+    'pointerup',
+    (event) => {
+      const pointer = pointers.get(event.pointerId);
+      if (pointer && !pinched && Math.hypot(event.clientX - pointer.startX, event.clientY - pointer.startY) <= TAP_SLOP_PX) {
+        tap(event);
+      }
+      release(event);
+    },
+    options,
+  );
   canvas.addEventListener('pointercancel', release, options);
   canvas.addEventListener('lostpointercapture', release, options);
   canvas.addEventListener('contextmenu', (event) => event.preventDefault(), options);
 
-  // Wheel: field of view in sphere mode; plane zoom in flat mode or with Shift / Ctrl.
-  let wheelTravel = 0;
-  let lastWheel = -Infinity;
-
+  // Wheel: plane zoom under the cursor, proportional to the wheel travel; in sphere mode, Ctrl or
+  // Shift turns it into the field of view.
   canvas.addEventListener(
     'wheel',
     (event) => {
@@ -196,83 +228,68 @@ export function attachInput(canvas: HTMLCanvasElement, store: Store): () => void
       else if (event.deltaMode === WheelEvent.DOM_DELTA_PAGE) delta *= canvas.clientHeight;
       if (delta === 0) return;
 
-      const planeZoom = store.state.mode === 'flat' || event.shiftKey || event.ctrlKey;
-      if (!planeZoom) {
+      if (store.state.mode === 'sphere' && (event.ctrlKey || event.shiftKey)) {
         store.update((state) => {
           state.camera.fov = clampFov(state.camera.fov * Math.exp(delta * FOV_PER_WHEEL_PX));
         });
         return;
       }
-
-      // Shift held for the wheel is a modifier here, not the "move down" key.
-      if (event.shiftKey) held.delete('ShiftLeft');
-      if (event.timeStamp - lastWheel > WHEEL_IDLE_MS || Math.sign(delta) !== Math.sign(wheelTravel)) wheelTravel = 0;
-      lastWheel = event.timeStamp;
-      wheelTravel += delta;
-      if (Math.abs(wheelTravel) < WHEEL_NOTCH_PX) return;
-      wheelTravel = 0;
-      zoomPlaneAt(event.clientX, event.clientY, delta < 0 ? PLANE_ZOOM_STEP : 1 / PLANE_ZOOM_STEP);
+      zoomAtClient(event.clientX, event.clientY, Math.exp(-delta * ZOOM_PER_WHEEL_PX));
     },
     { signal: listeners.signal, passive: false },
   );
 
-  // Eye movement: a frame loop that runs only while a movement key is held.
+  // Held W / S: a time-based zoom loop about the screen center that runs only while one is down.
   const held = new Set<string>();
-  let moveFrame = 0;
-  let lastMove = 0;
+  let zoomFrame = 0;
+  let lastZoom = 0;
 
-  const axis = (plus: string, minus: string): number => (held.has(plus) ? 1 : 0) - (held.has(minus) ? 1 : 0);
-
-  function move(now: number): void {
-    if (held.size === 0) {
-      moveFrame = 0;
+  function keyZoom(now: number): void {
+    const direction = (held.has('KeyW') ? 1 : 0) - (held.has('KeyS') ? 1 : 0);
+    if (!held.has('KeyW') && !held.has('KeyS')) {
+      zoomFrame = 0;
       return;
     }
-    const dt = clamp((now - lastMove) / 1000, 0, MAX_MOVE_DT);
-    lastMove = now;
-    moveFrame = requestAnimationFrame(move);
+    const dt = clamp((now - lastZoom) / 1000, 0, MAX_KEY_DT);
+    lastZoom = now;
+    zoomFrame = requestAnimationFrame(keyZoom);
+    if (direction === 0 || dt === 0) return;
 
-    const f = axis('KeyW', 'KeyS');
-    const r = axis('KeyD', 'KeyA');
-    const u = axis('Space', 'ShiftLeft');
-    const norm = Math.hypot(f, r, u);
-    if (norm === 0 || dt === 0 || store.state.mode !== 'sphere') return;
-    const step = (EYE_SPEED * dt) / norm;
-    store.update((state) => {
-      const { forward, right, up } = cameraBasis(state.camera);
-      const p = state.camera.position;
-      state.camera.position = clampEye([
-        p[0] + step * (f * forward[0] + r * right[0] + u * up[0]),
-        p[1] + step * (f * forward[1] + r * right[1] + u * up[1]),
-        p[2] + step * (f * forward[2] + r * right[2] + u * up[2]),
-      ]);
-    });
+    const speed = held.has('ShiftLeft') || held.has('ShiftRight') ? KEY_ZOOM_PER_S * KEY_ZOOM_FAST : KEY_ZOOM_PER_S;
+    const [px, py] = screenToPlanePixel(store.state, 0, 0, canvas.clientWidth / canvas.clientHeight);
+    zoomPlane(store, Math.exp(direction * speed * dt), px, py);
   }
 
   window.addEventListener(
     'keydown',
     (event) => {
+      // Shift only changes the key zoom speed; it is tracked wherever the focus is.
+      if (SHIFT_CODES[event.code]) {
+        held.add(event.code);
+        return;
+      }
       if (event.ctrlKey || event.metaKey || event.altKey || isTextEntry(event.target)) return;
-      // Sliders, buttons and the panel toggle keep Space, Enter and the arrows for themselves.
-      const nativeKeys =
-        event.target instanceof Element &&
-        event.target.closest('input, button, summary, select, textarea, a[href]') !== null;
 
-      // Physical keys (event.code): W A S D on QWERTY are Z Q S D on AZERTY.
-      if (MOVE_CODES[event.code]) {
-        if (event.code === 'Space' && nativeKeys) return;
+      if (KEY_ZOOM_CODES[event.code]) {
         event.preventDefault();
         held.add(event.code);
-        if (moveFrame === 0) {
-          lastMove = performance.now();
-          moveFrame = requestAnimationFrame(move);
+        if (zoomFrame === 0) {
+          lastZoom = performance.now();
+          zoomFrame = requestAnimationFrame(keyZoom);
         }
         return;
       }
 
-      const panStep = ARROW_PAN[event.key];
+      const panStep = KEY_PAN[event.code];
       if (panStep) {
-        if (nativeKeys) return;
+        // Sliders, buttons and the panel toggle keep the arrows for themselves.
+        if (
+          event.code.startsWith('Arrow') &&
+          event.target instanceof Element &&
+          event.target.closest('input, button, summary, select, textarea, a[href]') !== null
+        ) {
+          return;
+        }
         event.preventDefault();
         store.update((state) => pan(state.plane, panStep[0], panStep[1]));
         return;
@@ -292,14 +309,14 @@ export function attachInput(canvas: HTMLCanvasElement, store: Store): () => void
     options,
   );
 
-  // Releases always count, even with focus in a field, so the eye never keeps drifting.
+  // Releases always count, even with focus in a field, so the zoom never keeps running.
   window.addEventListener('keyup', (event) => held.delete(event.code), options);
   window.addEventListener('blur', () => held.clear(), options);
 
   return () => {
     listeners.abort();
-    cancelAnimationFrame(moveFrame);
-    moveFrame = 0;
+    cancelAnimationFrame(zoomFrame);
+    zoomFrame = 0;
     held.clear();
     pointers.clear();
   };
