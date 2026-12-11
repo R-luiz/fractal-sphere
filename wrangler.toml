@@ -1,0 +1,10 @@
+name = "robinluiz-fractal"
+account_id = "fa0552e9b5a434d96b991b25cf357f74"
+compatibility_date = "2026-12-11"
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "fractal.robinluiz.fr", custom_domain = true, zone_name = "robinluiz.fr" }]
+
+# Static site: the Vite build, served directly, no Worker code.
+[assets]
+directory = "./dist"

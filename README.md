@@ -14,6 +14,7 @@ règle tous les paramètres (itérations, bornes et grille du plan, caméra, ré
 npm install
 npm run dev     # serveur de développement
 npm run build   # vérification des types puis build statique dans dist/
+npm run deploy  # build puis publication sur https://fractal.robinluiz.fr (Cloudflare Workers, wrangler.toml)
 ```
 
 ## Commandes
