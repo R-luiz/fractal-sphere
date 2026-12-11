@@ -1,5 +1,7 @@
 # Fractale sphérique
 
+**En ligne : https://fractal.robinluiz.fr**
+
 L’ensemble de Mandelbrot dans le navigateur, calculé sur le GPU (WebGL2). C’est le portage web de
 [c-_fractal_display](https://github.com/R-luiz/c-_fractal_display) (C++/SDL2), avec les mêmes fonctions
 mathématiques (`pixelToComplex`, `zoom`, `pan`, `calculateFractalColor`) et, avec la palette « Gris (original) »,
